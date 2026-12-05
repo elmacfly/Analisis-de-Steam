@@ -59,6 +59,7 @@ def chart(fig):
 
 def player_trends():
     st.header("Histórico de jugadores")
+    st.sidebar.subheader("Filtros del histórico")
     days = st.sidebar.radio("Periodo", [1, 7, 30], index=1, format_func=lambda n: f"{n} días")
     try:
         records = read_history(days)
@@ -83,18 +84,6 @@ def player_trends():
     history = history[history["Juego"].isin(games)].copy()
     history["Captura"] = pd.to_datetime(history["Captura"], format="mixed", utc=True)
     history = history.sort_values("Captura")
-    stats = history.groupby("Juego", sort=False)["Jugadores"].agg(
-        Promedio="mean", Máximo="max", Capturas="size"
-    ).reindex(games)
-    st.dataframe(
-        stats.round({"Promedio": 1}), width="stretch",
-        column_config={"Promedio": st.column_config.NumberColumn("Promedio observado", format="%.1f"),
-                       "Máximo": "Máximo observado"},
-    )
-    st.sidebar.download_button(
-        "Descargar histórico CSV", history.to_csv(index=False).encode("utf-8-sig"),
-        "historico_jugadores.csv", "text/csv",
-    )
     figure = px.line(
         history, x="Captura", y="Jugadores", color="Juego", markers=True,
         labels={"Captura": "Hora de captura (UTC)", "Jugadores": "Jugadores simultáneos"},
@@ -105,6 +94,22 @@ def player_trends():
     if history.groupby("Juego").size().max() == 1:
         st.caption("Hay una captura por juego. Actualiza el ranking para añadir otro punto.")
     st.caption("Las horas están en UTC. El promedio y el máximo se calculan con las capturas disponibles.")
+    summary, download = st.columns([3, 1], vertical_alignment="center")
+    summary.subheader("Resumen del periodo")
+    download.download_button(
+        "Descargar histórico CSV", history.to_csv(index=False).encode("utf-8-sig"),
+        "historico_jugadores.csv", "text/csv",
+    )
+    stats = history.groupby("Juego", sort=False)["Jugadores"].agg(
+        Promedio="mean", Máximo="max", Capturas="size"
+    ).reindex(games)
+    st.dataframe(
+        stats.round({"Promedio": 1}), width="stretch",
+        column_config={
+            "Promedio": st.column_config.NumberColumn("Promedio observado", format="%.1f"),
+            "Máximo": "Máximo observado",
+        },
+    )
 
 
 @st.fragment(run_every="1m")
@@ -120,6 +125,7 @@ def periodic_capture(active_page):
 def ranking():
     st.header("Jugadores simultáneos")
     st.caption("Ranking de los juegos seleccionados. Cada conteo se consulta por separado.")
+    st.sidebar.subheader("Filtros del ranking")
     selected = st.sidebar.multiselect(
         "Juegos del catálogo", list(GAMES), default=st.session_state.get("ranking_selection", list(GAMES)),
         format_func=GAMES.get, key="ranking_games",
@@ -151,17 +157,21 @@ def ranking():
     top_game = data.iloc[0]
     leader_id = next(app_id for app_id in selected if GAMES[app_id] == top_game["Juego"])
     with metrics:
-        leader, active, coverage = st.columns(3)
-        leader.metric("Líder del ranking", top_game["Juego"], border=True)
+        leader, active, coverage = st.columns([2, 1, 1])
+        with leader.container(border=True):
+            st.caption("Líder del ranking")
+            name, action = st.columns([1, 1], vertical_alignment="center")
+            name.markdown(f"**{top_game['Juego']}**")
+            if action.button("Ver reseñas del líder", type="primary"):
+                st.session_state.leader_review_app = leader_id
+                st.rerun()
         active.metric("Jugadores del líder", f"{top_game['Jugadores']:,}", border=True)
         coverage.metric("Juegos con datos", f"{len(data)} de {len(selected)}", border=True)
-        if st.button("Ver reseñas del líder", type="primary"):
-            st.session_state.leader_review_app = leader_id
-            st.rerun()
     st.subheader("Ranking actual")
     colors = ["#2DD4BF"] + [CHART_BLUE] * (len(data) - 1)
-    figure = px.bar(data, x="Jugadores", y="Juego", orientation="h")
-    figure.update_traces(marker_color=colors)
+    figure = px.bar(data, x="Jugadores", y="Juego", orientation="h", text="Jugadores")
+    figure.update_traces(marker_color=colors, textposition="outside", texttemplate="%{x:,d}", cliponaxis=False)
+    figure.update_xaxes(range=[0, max(1, top_game["Jugadores"] * 1.22)])
     figure.update_yaxes(autorange="reversed", title=None)
     figure.update_layout(height=max(370, 36 * len(data)))
     chart(figure)
@@ -170,6 +180,7 @@ def ranking():
 def reviews_view():
     st.header("Sentimiento de las reseñas")
     st.caption("VADER clasifica el texto en inglés. El voto de Steam lo elige quien escribe la reseña.")
+    st.sidebar.subheader("Filtros de reseñas")
     app_id = st.sidebar.selectbox(
         "Juego", list(GAMES), index=list(GAMES).index(st.session_state.get("review_app", next(iter(GAMES)))),
         format_func=GAMES.get, key="review_game",
@@ -180,10 +191,12 @@ def reviews_view():
     )
     sentiment = st.sidebar.selectbox("Sentimiento VADER", ["Todos", *SENTIMENTS])
     vote = st.sidebar.selectbox("Voto de Steam", ["Todos", *VOTES])
-    heading, cover = st.columns([3, 1])
-    heading.subheader(GAMES[app_id])
-    cover_url = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg"
-    cover.image(cover_url, width="stretch")
+    with st.container(border=True):
+        cover, heading = st.columns([1, 3], vertical_alignment="center")
+        cover_url = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg"
+        cover.image(cover_url, width=220)
+        heading.subheader(GAMES[app_id])
+        sample = heading.empty()
     try:
         with st.spinner("Preparando la muestra…"):
             reviews = cached_reviews(app_id, limit)
@@ -196,12 +209,12 @@ def reviews_view():
         st.info("Steam no devolvió reseñas en inglés para esta consulta.")
         return
 
+    sample.caption(f"Muestra de {len(reviews)} reseñas recientes en inglés")
     data = pd.DataFrame(score_reviews(reviews, vader()))
     totals = data["VADER"].value_counts().reindex(SENTIMENTS, fill_value=0)
     positive, recommends = st.columns(2)
     positive.metric("Textos positivos según VADER", f"{totals['Positivo'] / len(data):.1%}", border=True)
     recommends.metric("Recomiendan en Steam", f"{data['Voto Steam'].eq('Recomienda').mean():.1%}", border=True)
-    st.caption(f"Muestra de {len(data)} reseñas en inglés")
 
     left, right = st.columns(2)
     with left:
@@ -249,7 +262,11 @@ def reviews_view():
     if vote != "Todos":
         visible = visible[visible["Voto Steam"].eq(vote)]
     st.caption(f"{len(visible)} de {len(data)} reseñas")
-    st.dataframe(visible, hide_index=True, width="stretch")
+    styled = visible.style.map(
+        lambda sentiment: f"color: {SENTIMENT_COLORS[sentiment]}; font-weight: 600",
+        subset=["VADER"],
+    )
+    st.dataframe(styled, hide_index=True, width="stretch")
     # Evita que un texto de terceros se interprete como fórmula al abrir el CSV.
     export = visible.copy()
     export["Reseña"] = export["Reseña"].map(
@@ -269,6 +286,7 @@ def reviews_view():
 def compare_games():
     st.header("Comparar juegos")
     st.caption("Reseñas recientes en inglés con el mismo límite de muestra por juego.")
+    st.sidebar.subheader("Filtros de comparación")
     with st.sidebar.form("comparison"):
         selected = st.multiselect(
             "Juegos para comparar", list(GAMES), default=list(GAMES)[:2],
@@ -312,12 +330,17 @@ def compare_games():
     measures = ["Textos positivos (VADER)", "Recomiendan (Steam)"]
     figure = px.bar(
         data.melt(id_vars=["Muestra", "Reseñas"], value_vars=measures, var_name="Métrica", value_name="Proporción"),
-        x="Muestra", y="Proporción", color="Métrica", barmode="group", hover_data=["Reseñas"],
+        x="Proporción", y="Muestra", color="Métrica", barmode="group", orientation="h",
+        text="Proporción", hover_data={"Reseñas": True, "Proporción": ":.1%"},
         category_orders={"Muestra": data["Muestra"].tolist()},
         color_discrete_sequence=[SENTIMENT_COLORS["Positivo"], CHART_BLUE],
     )
-    figure.update_xaxes(title=None)
-    figure.update_yaxes(tickformat=".0%", range=[0, 1])
+    figure.update_traces(textposition="outside", texttemplate="%{x:.1%}", cliponaxis=False)
+    figure.update_xaxes(
+        title=None, range=[0, 1.18], tickformat=".0%", tickmode="array",
+        tickvals=[0, 0.25, 0.5, 0.75, 1],
+    )
+    figure.update_yaxes(title=None, autorange="reversed", automargin=True)
     figure.update_layout(legend=dict(orientation="h", y=1.12))
     chart(figure)
 
