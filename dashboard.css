@@ -1,0 +1,29 @@
+:root {
+  color-scheme: dark;
+  --bs-body-bg: #141c28;
+  --bs-body-color: #e7ebf1;
+  --bs-border-color: #344154;
+  --bs-link-color: #60a5fa;
+  --bs-link-hover-color: #93c5fd;
+}
+.dashboard-heading { padding: 1.4rem 0 .65rem; }
+.dashboard-heading p, .muted { color: #b0bfd2; }
+.page-content { padding-top: 1.25rem; }
+.page-content > h2, .sidebar h2 { font-size: 1.25rem; }
+.bslib-sidebar-layout > .sidebar, .card, .metric { background: #1e2938; color: #e7ebf1; }
+.card-header { background: #233146; font-weight: 600; }
+.metric { border: 1px solid #344154; border-radius: .7rem; padding: .85rem 1rem; margin-bottom: .8rem; }
+.metric strong { font-size: 1.24rem; }
+.leader, .game-heading, .table-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .7rem; }
+.leader, .table-heading { justify-content: space-between; }
+.game-heading img { width: min(220px, 100%); border-radius: .35rem; }
+.game-heading h3, .game-heading p { margin-bottom: .2rem; }
+.notice { color: #fbbf24; }
+.btn-primary { --bs-btn-bg: #60a5fa; --bs-btn-border-color: #60a5fa; --bs-btn-color: #101828;
+  --bs-btn-hover-bg: #93c5fd; --bs-btn-hover-border-color: #93c5fd; --bs-btn-hover-color: #101828; }
+.form-select, .selectize-input, .selectize-input.full, .selectize-dropdown {
+  background: #192432; color: #e7ebf1; border-color: #556780;
+}
+.selectize-input input { color: #e7ebf1; }
+.selectize-control.multi .selectize-input > div { background: #60a5fa; color: #101828; }
+.nav-tabs .nav-link.active { color: #e7ebf1; background: #1e2938; border-color: #344154; }

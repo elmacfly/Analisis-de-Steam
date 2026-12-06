@@ -2,17 +2,27 @@
 
 Proyecto de Programación de Ciencia de Datos. Explora qué títulos de una selección de Steam tienen más jugadores simultáneos y cómo se relaciona el sentimiento de sus reseñas con el voto de recomendación.
 
-## Ejecutar en Windows
+## Ejecutar en Windows y macOS
 
-Abre PowerShell en esta carpeta. Se requiere Python 3.12 y conexión para instalar las dependencias y consultar Steam.
+Usa Python 3.12, la versión con la que se verificó el proyecto, y conexión a internet para instalar las dependencias y consultar Steam.
+
+En Windows, abre PowerShell en esta carpeta.
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m streamlit run app.py
+.\.venv\Scripts\python.exe -m shiny run --port 8501 app.py
 ```
 
-Abre la dirección local que imprime Streamlit. Las consultas usan endpoints públicos de Steam y no requieren una clave en la app. La barra lateral muestra los controles de la pestaña activa.
+En macOS, abre Terminal en esta carpeta.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m shiny run --port 8501 app.py
+```
+
+Abre la dirección local que imprime Shiny. Las consultas usan endpoints públicos de Steam y no requieren una clave en la app. La barra lateral muestra los controles de la pestaña activa.
 
 Si ya existe la carpeta `.venv` con las dependencias instaladas, ejecuta directamente el último comando. Si `py` no detecta Python, usa la ruta completa al ejecutable de tu instalación de Python 3.12 en el primer comando.
 
@@ -27,7 +37,7 @@ En **Reseñas**, el histograma incluye los umbrales de VADER. La comparación po
 - **Ranking.** El programa consulta los identificadores de 12 juegos en paralelo y ordena los conteos de mayor a menor. Son jugadores conectados en el momento de la consulta. El ranking cubre los juegos seleccionados del catálogo. Se muestra la cobertura de la consulta y se excluyen los conteos ausentes.
 - **Reseñas.** Se solicita una muestra de reseñas recientes en inglés, con paginación y deduplicación por identificador. Puede haber menos reseñas que el máximo solicitado. Se conserva el texto original porque VADER usa señales como la puntuación y las mayúsculas.
 - **Sentimiento.** Se clasifica el puntaje `compound` como positivo si es ≥ 0.05, negativo si es ≤ −0.05 y neutral entre ambos umbrales. La tabla cruzada compara esa clasificación con el voto de la persona que publicó la reseña. El voto sirve como referencia descriptiva y VADER puede equivocarse con sarcasmo o jerga. La muestra reciente en inglés representa únicamente las reseñas recuperadas.
-- **Programación.** `steam_data.py` contiene las consultas HTTP y la transformación. `app.py` usa pandas para la agregación, Plotly para las gráficas y Streamlit para los filtros y la exportación CSV.
+- **Programación.** `steam_data.py` contiene las consultas HTTP y la transformación. `player_history.py` guarda las capturas en SQLite. `app.py` usa pandas para la agregación, Plotly para las gráficas y Shiny para la interfaz reactiva y la exportación CSV. `dashboard.css` define el tema visual.
 
 ## Preguntas para la exposición
 

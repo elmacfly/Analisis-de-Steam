@@ -1,353 +1,447 @@
+"""Dashboard de Steam en Shiny para Python."""
+import asyncio
+from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 import sqlite3
 from time import monotonic
 
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import requests
-import streamlit as st
+from shiny import App, reactive, render, ui
+from shinywidgets import output_widget, render_plotly
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from player_history import read_history, record_snapshot
 from steam_data import GAMES, SENTIMENTS, fetch_reviews, player_snapshot, score_reviews
 
 VOTES = ["Recomienda", "No recomienda"]
-REVIEW_LIMITS = [25, 50, 100, 200, 300]
+LIMITS = [25, 50, 100, 200, 300]
+BLUE = "#60A5FA"
+COLORS = {"Positivo": "#34D399", "Neutral": "#FBBF24", "Negativo": "#FB7185"}
 REVIEW_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError)
-CHART_BLUE = "#60A5FA"
-SENTIMENT_COLORS = {"Positivo": "#34D399", "Neutral": "#FBBF24", "Negativo": "#FB7185"}
+GAME_CHOICES = {str(key): name for key, name in GAMES.items()}
+ANALYZER = SentimentIntensityAnalyzer()
 
-st.set_page_config(page_title="Análisis de Steam", layout="wide")
-st.title("Análisis de Steam")
-st.caption("Actividad de jugadores y análisis de reseñas de videojuegos")
-if "leader_review_app" in st.session_state:
-    st.session_state.review_app = st.session_state.pop("leader_review_app")
-    st.session_state.section = "Reseñas"
-st.session_state.setdefault("section", "Ranking")
-page = st.segmented_control(
-    "Sección", ["Ranking", "Histórico", "Reseñas", "Comparar juegos"], selection_mode="single",
-    required=True, key="section", label_visibility="collapsed",
+
+def game_select(id_, label, selected, multiple=False, maximum=None):
+    options = {"maxItems": maximum} if maximum else {}
+    return ui.input_selectize(
+        id_, label, GAME_CHOICES, selected=selected, multiple=multiple, options=options,
+    )
+
+
+def filters(page, title, *controls):
+    return ui.panel_conditional(f"input.section === '{page}'", ui.h2(title), *controls)
+
+
+def graph_card(title, plot_id, *controls):
+    return ui.card(ui.card_header(title), *controls, output_widget(plot_id))
+
+
+def page(name, value, *contents):
+    return ui.nav_panel(name, ui.div(*contents, class_="page-content"), value=value)
+
+
+app_ui = ui.page_fluid(
+    ui.include_css(Path(__file__).with_name("dashboard.css")),
+    ui.tags.header(
+        ui.h1("Análisis de Steam"),
+        ui.p("Actividad de jugadores y análisis de reseñas de videojuegos"),
+        class_="dashboard-heading",
+    ),
+    ui.layout_sidebar(
+        ui.sidebar(
+            filters("ranking", "Filtros del ranking",
+                    game_select("games", "Juegos del catálogo", list(GAME_CHOICES), True),
+                    ui.input_action_button("refresh", "Actualizar conteos")),
+            filters("history", "Filtros del histórico",
+                    ui.input_select("days", "Periodo", {"1": "1 día", "7": "7 días", "30": "30 días"}, selected="7"),
+                    game_select("history_games", "Comparar hasta 3 juegos", list(GAME_CHOICES)[:3], True, 3)),
+            filters("reviews", "Filtros de reseñas",
+                    game_select("review_game", "Juego", "730"),
+                    ui.input_select("review_limit", "Máximo de reseñas recientes", LIMITS, selected=100),
+                    ui.input_select("sentiment", "Sentimiento VADER", ["Todos", *SENTIMENTS]),
+                    ui.input_select("vote", "Voto de Steam", ["Todos", *VOTES]),
+                    ui.input_action_button("retry_reviews", "Volver a consultar")),
+            filters("compare", "Filtros de comparación",
+                    game_select("compare_games", "Juegos para comparar", list(GAME_CHOICES)[:2], True, 3),
+                    ui.input_select("compare_limit", "Máximo por juego", LIMITS, selected=50),
+                    ui.input_action_button("compare", "Comparar", class_="btn-primary")),
+            width=275,
+        ),
+        ui.navset_tab(
+            page("Ranking", "ranking", ui.h2("Jugadores simultáneos"),
+                 ui.output_ui("ranking_status"), ui.output_ui("ranking_metrics"),
+                 graph_card("Ranking actual", "rank_chart")),
+            page("Histórico", "history", ui.h2("Histórico de jugadores"),
+                 graph_card("Evolución de jugadores", "history_chart"),
+                 ui.output_text("history_note"),
+                 ui.card(ui.card_header(ui.div(ui.span("Resumen del periodo"),
+                         ui.download_button("history_csv", "Descargar histórico CSV"), class_="table-heading")),
+                         ui.output_data_frame("history_table"))),
+            page("Reseñas", "reviews", ui.h2("Sentimiento de las reseñas"),
+                 ui.output_ui("review_heading"), ui.output_ui("review_metrics"),
+                 ui.layout_columns(
+                     graph_card("Distribución del puntaje VADER", "histogram",
+                                ui.p("Umbrales en −0.05 y +0.05", class_="muted")),
+                     graph_card("Sentimiento por voto en Steam", "vote_chart",
+                                ui.input_radio_buttons("scale", "Escala", ["Conteo", "Porcentaje"], inline=True)),
+                 ),
+                 ui.card(ui.card_header(ui.div(ui.span("Explorar reseñas"),
+                         ui.download_button("review_csv", "Descargar reseñas filtradas"), class_="table-heading")),
+                         ui.output_text("review_count"), ui.output_data_frame("review_table")),
+                 ui.tags.details(ui.tags.summary("Cómo se interpreta VADER"),
+                                 ui.p("El puntaje compound va de −1 a +1. Es negativo hasta −0.05 "
+                                      "y positivo desde +0.05. Los valores intermedios son neutros. "
+                                      "El sarcasmo y la jerga pueden afectar la clasificación."))),
+            page("Comparar juegos", "compare", ui.h2("Comparar juegos"),
+                 ui.p("Reseñas recientes en inglés con el mismo límite por juego.", class_="muted"),
+                 ui.output_ui("comparison_status"), graph_card("Sentimiento y recomendación", "comparison_chart")),
+            id="section", selected="ranking",
+        ),
+    ),
+    title="Análisis de Steam",
 )
 
 
-@st.cache_data(ttl=180)
-def cached_ranking(app_ids):
+def metric(label, value):
+    return ui.div(ui.div(label, class_="muted"), ui.strong(value), class_="metric")
+
+
+def figure_style(figure, height=380):
+    figure.update_layout(
+        template="plotly_dark", paper_bgcolor="#1E2938", plot_bgcolor="#1E2938",
+        font_color="#E7EBF1", height=height, margin=dict(l=12, r=24, t=35, b=15),
+        legend=dict(orientation="h", y=1.08),
+    )
+    figure.update_xaxes(gridcolor="#344154", automargin=True)
+    figure.update_yaxes(gridcolor="#344154", automargin=True)
+    return figure
+
+
+def empty_figure(message):
+    figure = go.Figure()
+    figure.add_annotation(text=message, x=0.5, y=0.5, xref="paper", yref="paper", showarrow=False)
+    figure.update_xaxes(visible=False)
+    figure.update_yaxes(visible=False)
+    return figure_style(figure, height=210)
+
+
+def capture_games(app_ids):
     rows, captured = player_snapshot(app_ids)
     try:
         record_snapshot(rows, captured)
+        return rows, captured, True
     except sqlite3.Error:
         return rows, captured, False
-    return rows, captured, True
 
 
-@st.cache_data(ttl=600)
-def cached_reviews(app_id, limit):
-    return fetch_reviews(app_id, limit)
+def server(input, output, session):
+    snapshot = reactive.Value(None)
+    reviews_result = reactive.Value(None)
+    comparison = reactive.Value(None)
+    review_cache = {}
 
-
-@st.cache_resource
-def vader():
-    return SentimentIntensityAnalyzer()
-
-
-def chart(fig):
-    fig.update_layout(margin=dict(l=8, r=16, t=20, b=8))
-    fig.update_xaxes(gridcolor="#2C394A", zerolinecolor="#3A495C")
-    fig.update_yaxes(gridcolor="#2C394A", zerolinecolor="#3A495C")
-    st.plotly_chart(fig, width="stretch")
-
-
-def player_trends():
-    st.header("Histórico de jugadores")
-    st.sidebar.subheader("Filtros del histórico")
-    days = st.sidebar.radio("Periodo", [1, 7, 30], index=1, format_func=lambda n: f"{n} días")
-    try:
-        records = read_history(days)
-    except sqlite3.Error:
-        st.warning("No se pudo leer el histórico local.")
-        return
-    if not records:
-        st.info("El histórico aparecerá cuando Steam devuelva la primera captura.")
-        return
-    history = pd.DataFrame(records, columns=["Captura", "Juego", "Jugadores"])
-    available = set(history["Juego"])
-    options = [game for game in GAMES.values() if game in available]
-    previous = st.session_state.get("trend_selection", options[:3])
-    games = st.sidebar.multiselect(
-        "Comparar hasta 3 juegos", options, default=[game for game in previous if game in options],
-        max_selections=3,
-    )
-    st.session_state.trend_selection = games
-    if not games:
-        st.caption("Selecciona un juego para ver sus capturas.")
-        return
-    history = history[history["Juego"].isin(games)].copy()
-    history["Captura"] = pd.to_datetime(history["Captura"], format="mixed", utc=True)
-    history = history.sort_values("Captura")
-    figure = px.line(
-        history, x="Captura", y="Jugadores", color="Juego", markers=True,
-        labels={"Captura": "Hora de captura (UTC)", "Jugadores": "Jugadores simultáneos"},
-        category_orders={"Juego": games}, color_discrete_sequence=[CHART_BLUE, "#FBBF24", "#B794F6"],
-    )
-    figure.update_layout(legend=dict(orientation="h", y=1.12), height=440)
-    chart(figure)
-    if history.groupby("Juego").size().max() == 1:
-        st.caption("Hay una captura por juego. Actualiza el ranking para añadir otro punto.")
-    st.caption("Las horas están en UTC. El promedio y el máximo se calculan con las capturas disponibles.")
-    summary, download = st.columns([3, 1], vertical_alignment="center")
-    summary.subheader("Resumen del periodo")
-    download.download_button(
-        "Descargar histórico CSV", history.to_csv(index=False).encode("utf-8-sig"),
-        "historico_jugadores.csv", "text/csv",
-    )
-    stats = history.groupby("Juego", sort=False)["Jugadores"].agg(
-        Promedio="mean", Máximo="max", Capturas="size"
-    ).reindex(games)
-    st.dataframe(
-        stats.round({"Promedio": 1}), width="stretch",
-        column_config={
-            "Promedio": st.column_config.NumberColumn("Promedio observado", format="%.1f"),
-            "Máximo": "Máximo observado",
-        },
-    )
-
-
-@st.fragment(run_every="1m")
-def periodic_capture(active_page):
-    selected = st.session_state.get("ranking_selection", list(GAMES))
-    if selected and monotonic() - st.session_state.get("capture_clock", float("-inf")) >= 1800:
-        cached_ranking(tuple(selected))
-        st.session_state.capture_clock = monotonic()
-        if active_page in ("Ranking", "Histórico"):
-            st.rerun()
-
-
-def ranking():
-    st.header("Jugadores simultáneos")
-    st.caption("Ranking de los juegos seleccionados. Cada conteo se consulta por separado.")
-    st.sidebar.subheader("Filtros del ranking")
-    selected = st.sidebar.multiselect(
-        "Juegos del catálogo", list(GAMES), default=st.session_state.get("ranking_selection", list(GAMES)),
-        format_func=GAMES.get, key="ranking_games",
-    )
-    st.session_state.ranking_selection = selected
-    if not selected:
-        st.info("Selecciona al menos un juego para consultar el ranking.")
-        return
-    metrics = st.container()
-    if st.sidebar.button("Actualizar conteos"):
-        cached_ranking.clear(tuple(selected))
-    status = st.empty()
-    with st.spinner("Consultando jugadores activos…"):
-        rows, captured, saved = cached_ranking(tuple(selected))
-    age = (datetime.now(timezone.utc) - captured).total_seconds()
-    st.session_state.capture_clock = monotonic() - age
-    status.caption(f"Última consulta · {captured:%d/%m/%Y %H:%M:%S} UTC")
-    if not saved:
-        st.warning("Steam respondió, pero no se pudo guardar la captura.")
-    data = pd.DataFrame(rows)
-    missing = data.loc[data["Jugadores"].isna(), "Juego"].tolist()
-    if missing:
-        st.warning("Sin datos de Steam para " + ", ".join(missing))
-    data = data.dropna().sort_values("Jugadores", ascending=False)
-    if data.empty:
-        st.info("Pulsa Actualizar conteos para volver a consultar Steam.")
-        return
-    data["Jugadores"] = data["Jugadores"].astype(int)
-    top_game = data.iloc[0]
-    leader_id = next(app_id for app_id in selected if GAMES[app_id] == top_game["Juego"])
-    with metrics:
-        leader, active, coverage = st.columns([2, 1, 1])
-        with leader.container(border=True):
-            st.caption("Líder del ranking")
-            name, action = st.columns([1, 1], vertical_alignment="center")
-            name.markdown(f"**{top_game['Juego']}**")
-            if action.button("Ver reseñas del líder", type="primary"):
-                st.session_state.leader_review_app = leader_id
-                st.rerun()
-        active.metric("Jugadores del líder", f"{top_game['Jugadores']:,}", border=True)
-        coverage.metric("Juegos con datos", f"{len(data)} de {len(selected)}", border=True)
-    st.subheader("Ranking actual")
-    colors = ["#2DD4BF"] + [CHART_BLUE] * (len(data) - 1)
-    figure = px.bar(data, x="Jugadores", y="Juego", orientation="h", text="Jugadores")
-    figure.update_traces(marker_color=colors, textposition="outside", texttemplate="%{x:,d}", cliponaxis=False)
-    figure.update_xaxes(range=[0, max(1, top_game["Jugadores"] * 1.22)])
-    figure.update_yaxes(autorange="reversed", title=None)
-    figure.update_layout(height=max(370, 36 * len(data)))
-    chart(figure)
-
-
-def reviews_view():
-    st.header("Sentimiento de las reseñas")
-    st.caption("VADER clasifica el texto en inglés. El voto de Steam lo elige quien escribe la reseña.")
-    st.sidebar.subheader("Filtros de reseñas")
-    app_id = st.sidebar.selectbox(
-        "Juego", list(GAMES), index=list(GAMES).index(st.session_state.get("review_app", next(iter(GAMES)))),
-        format_func=GAMES.get, key="review_game",
-    )
-    st.session_state.review_app = app_id
-    limit = st.sidebar.select_slider(
-        "Máximo de reseñas recientes", REVIEW_LIMITS, value=100
-    )
-    sentiment = st.sidebar.selectbox("Sentimiento VADER", ["Todos", *SENTIMENTS])
-    vote = st.sidebar.selectbox("Voto de Steam", ["Todos", *VOTES])
-    with st.container(border=True):
-        cover, heading = st.columns([1, 3], vertical_alignment="center")
-        cover_url = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg"
-        cover.image(cover_url, width=220)
-        heading.subheader(GAMES[app_id])
-        sample = heading.empty()
-    try:
-        with st.spinner("Preparando la muestra…"):
-            reviews = cached_reviews(app_id, limit)
-    except REVIEW_ERRORS:
-        st.error("No se pudieron consultar las reseñas de Steam.")
-        if st.button("Reintentar"):
-            st.rerun()
-        return
-    if not reviews:
-        st.info("Steam no devolvió reseñas en inglés para esta consulta.")
-        return
-
-    sample.caption(f"Muestra de {len(reviews)} reseñas recientes en inglés")
-    data = pd.DataFrame(score_reviews(reviews, vader()))
-    totals = data["VADER"].value_counts().reindex(SENTIMENTS, fill_value=0)
-    positive, recommends = st.columns(2)
-    positive.metric("Textos positivos según VADER", f"{totals['Positivo'] / len(data):.1%}", border=True)
-    recommends.metric("Recomiendan en Steam", f"{data['Voto Steam'].eq('Recomienda').mean():.1%}", border=True)
-
-    left, right = st.columns(2)
-    with left:
-        st.subheader("Distribución del puntaje VADER")
-        st.caption("Los umbrales de clasificación se marcan en −0.05 y +0.05.")
-        figure = px.histogram(
-            data, x="Compound", color="VADER", barmode="stack",
-            category_orders={"VADER": SENTIMENTS}, color_discrete_map=SENTIMENT_COLORS,
+    async def get_reviews(app_id, limit):
+        key = (app_id, limit)
+        cached = review_cache.get(key)
+        if cached and monotonic() - cached[0] < 600:
+            return cached[1]
+        raw = await asyncio.to_thread(fetch_reviews, app_id, limit)
+        data = pd.DataFrame(
+            score_reviews(raw, ANALYZER), columns=["Reseña", "VADER", "Compound", "Voto Steam"],
         )
+        review_cache[key] = (monotonic(), data)
+        return data
+
+    @reactive.effect
+    async def capture():
+        reactive.invalidate_later(1800)
+        input.refresh()
+        games = tuple(map(int, input.games() or ()))
+        if not games:
+            snapshot.set(None)
+            return
+        snapshot.set(await asyncio.to_thread(capture_games, games))
+
+    @reactive.calc
+    def ranked():
+        result = snapshot()
+        if result is None:
+            return pd.DataFrame(columns=["Juego", "Jugadores"])
+        return pd.DataFrame(result[0]).dropna().astype({"Jugadores": int}).sort_values("Jugadores", ascending=False)
+
+    @render.ui
+    def ranking_status():
+        result = snapshot()
+        if result is None:
+            return ui.p("Selecciona al menos un juego para consultar el ranking.", class_="muted")
+        rows, captured, saved = result
+        missing = [row["Juego"] for row in rows if row["Jugadores"] is None]
+        return ui.TagList(
+            ui.p(f"Última consulta · {captured:%d/%m/%Y %H:%M:%S} UTC", class_="muted"),
+            ui.p("Sin datos de Steam para " + ", ".join(missing), class_="notice") if missing else None,
+            ui.p("La captura no se pudo guardar.", class_="notice") if not saved else None,
+        )
+
+    @render.ui
+    def ranking_metrics():
+        data = ranked()
+        if data.empty:
+            return None
+        top = data.iloc[0]
+        return ui.layout_columns(
+            ui.div(ui.div(ui.div("Líder del ranking", class_="muted"), ui.strong(top["Juego"])),
+                   ui.input_action_button("leader", "Ver reseñas del líder", class_="btn-primary"),
+                   class_="metric leader"),
+            metric("Jugadores del líder", f"{top['Jugadores']:,}"),
+            metric("Juegos con datos", f"{len(data)} de {len(snapshot()[0])}"),
+            col_widths=(6, 3, 3),
+        )
+
+    @reactive.effect
+    @reactive.event(input.leader)
+    def show_leader():
+        data = ranked()
+        if data.empty:
+            return
+        app_id = next(key for key, name in GAME_CHOICES.items() if name == data.iloc[0]["Juego"])
+        ui.update_selectize("review_game", selected=app_id)
+        ui.update_navset("section", selected="reviews")
+
+    @render_plotly
+    def rank_chart():
+        data = ranked()
+        if data.empty:
+            return empty_figure("No hay conteos disponibles.")
+        figure = px.bar(data, x="Jugadores", y="Juego", orientation="h", text="Jugadores")
+        figure.update_traces(marker_color=["#2DD4BF"] + [BLUE] * (len(data) - 1),
+                             textposition="outside", texttemplate="%{x:,d}", cliponaxis=False)
+        figure.update_xaxes(range=[0, max(1, data["Jugadores"].max() * 1.22)])
+        figure.update_yaxes(autorange="reversed", title=None)
+        return figure_style(figure, max(370, 36 * len(data)))
+
+    @reactive.calc
+    def history_data():
+        snapshot()
+        games = [GAMES[int(key)] for key in input.history_games() or ()]
+        try:
+            data = pd.DataFrame(read_history(int(input.days())), columns=["Captura", "Juego", "Jugadores"])
+        except sqlite3.Error:
+            return None
+        data = data[data["Juego"].isin(games)].copy()
+        data["Captura"] = pd.to_datetime(data["Captura"], format="mixed", utc=True)
+        return data.sort_values("Captura")
+
+    @render_plotly
+    def history_chart():
+        data = history_data()
+        if data is None or data.empty:
+            return empty_figure("Sin capturas para los juegos y el periodo seleccionados.")
+        figure = px.line(data, x="Captura", y="Jugadores", color="Juego", markers=True,
+                         labels={"Captura": "Hora de captura (UTC)", "Jugadores": "Jugadores simultáneos"},
+                         color_discrete_sequence=[BLUE, "#FBBF24", "#B794F6"])
+        return figure_style(figure, 440)
+
+    @render.text
+    def history_note():
+        data = history_data()
+        if data is None:
+            return "No se pudo leer el histórico local."
+        if not data.empty and data.groupby("Juego").size().max() == 1:
+            return "Hay una captura por juego. Actualiza el ranking para añadir otro punto."
+        return "Las horas están en UTC. Las estadísticas se calculan con las capturas disponibles."
+
+    @render.data_frame
+    def history_table():
+        data = history_data()
+        if data is None:
+            data = pd.DataFrame(columns=["Juego", "Jugadores"])
+        summary = data.groupby("Juego", sort=False)["Jugadores"].agg(
+            Promedio="mean", Máximo="max", Capturas="size",
+        ).round({"Promedio": 1}).reset_index()
+        return render.DataGrid(summary, width="100%")
+
+    @render.download(filename="historico_jugadores.csv")
+    def history_csv():
+        data = history_data()
+        if data is None:
+            data = pd.DataFrame(columns=["Captura", "Juego", "Jugadores"])
+        yield data.to_csv(index=False).encode("utf-8-sig")
+
+    @reactive.effect
+    async def load_reviews():
+        if input.section() != "reviews":
+            return
+        input.retry_reviews()
+        app_id, limit = int(input.review_game()), int(input.review_limit())
+        try:
+            data = await get_reviews(app_id, limit)
+        except REVIEW_ERRORS:
+            data = None
+        reviews_result.set((app_id, limit, data))
+
+    @reactive.calc
+    def current_reviews():
+        result = reviews_result()
+        if result and result[:2] == (int(input.review_game()), int(input.review_limit())):
+            return result[2]
+        return None
+
+    @render.ui
+    def review_heading():
+        app_id = int(input.review_game())
+        data = current_reviews()
+        result = reviews_result()
+        if data is not None:
+            text = f"Muestra de {len(data)} reseñas recientes en inglés" if len(data) else "Steam no devolvió reseñas en inglés."
+        elif result and result[:2] == (app_id, int(input.review_limit())):
+            text = "No se pudieron consultar las reseñas de Steam."
+        else:
+            text = "Consultando reseñas de Steam…"
+        return ui.div(
+            ui.img(src=f"https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg",
+                   alt=f"Portada de {GAMES[app_id]}"),
+            ui.div(ui.h3(GAMES[app_id]), ui.p(text, class_="muted")),
+            class_="metric game-heading",
+        )
+
+    @render.ui
+    def review_metrics():
+        data = current_reviews()
+        if data is None or data.empty:
+            return None
+        return ui.layout_columns(
+            metric("Textos positivos según VADER", f"{data['VADER'].eq('Positivo').mean():.1%}"),
+            metric("Recomiendan en Steam", f"{data['Voto Steam'].eq('Recomienda').mean():.1%}"),
+        )
+
+    @render_plotly
+    def histogram():
+        data = current_reviews()
+        if data is None or data.empty:
+            return empty_figure("Sin reseñas para analizar.")
+        figure = px.histogram(data, x="Compound", color="VADER", barmode="stack",
+                              category_orders={"VADER": SENTIMENTS}, color_discrete_map=COLORS)
         figure.update_traces(xbins=dict(start=-1, end=1.01, size=0.1))
         figure.update_xaxes(range=[-1.01, 1.01], title="Puntaje compound")
         figure.update_yaxes(title="Reseñas")
         for threshold in (-0.05, 0.05):
             figure.add_vline(x=threshold, line_dash="dot", line_color="#D7DFE9")
-        figure.update_layout(showlegend=False, bargap=0.08)
-        chart(figure)
-    with right:
-        st.subheader("Sentimiento por voto en Steam")
-        scale = st.radio("Escala", ["Conteo", "Porcentaje"], horizontal=True, label_visibility="collapsed")
-        cross = pd.crosstab(data["Voto Steam"], data["VADER"])
-        cross = cross.reindex(index=VOTES, columns=SENTIMENTS, fill_value=0)
-        counts = cross.rename_axis(index="Voto Steam", columns="Sentimiento").stack().rename("Reseñas").reset_index()
-        vote_sizes = cross.sum(axis=1)
-        counts["Total del grupo"] = counts["Voto Steam"].map(vote_sizes)
-        counts["Porcentaje"] = counts["Reseñas"].div(counts["Total del grupo"].replace(0, float("nan"))).fillna(0)
-        figure = px.bar(
-            counts, x="Voto Steam", y="Porcentaje" if scale == "Porcentaje" else "Reseñas",
-            color="Sentimiento", barmode="stack",
-            category_orders={"Sentimiento": SENTIMENTS, "Voto Steam": VOTES},
-            color_discrete_map=SENTIMENT_COLORS,
-            hover_data={"Reseñas": True, "Total del grupo": True, "Porcentaje": ":.1%"},
-        )
-        figure.update_xaxes(
-            title=None, tickmode="array", tickvals=VOTES,
-            ticktext=[f"{vote}<br>n = {vote_sizes[vote]}" for vote in VOTES],
-        )
-        if scale == "Porcentaje":
+        return figure_style(figure)
+
+    @render_plotly
+    def vote_chart():
+        data = current_reviews()
+        if data is None or data.empty:
+            return empty_figure("Sin reseñas para analizar.")
+        counts = Counter(zip(data["Voto Steam"], data["VADER"]))
+        sizes = data["Voto Steam"].value_counts().reindex(VOTES, fill_value=0)
+        rows = [
+            {"Voto": vote, "Sentimiento": sentiment, "Reseñas": counts[vote, sentiment],
+             "Porcentaje": counts[vote, sentiment] / max(1, sizes[vote])}
+            for vote in VOTES for sentiment in SENTIMENTS
+        ]
+        percentage = input.scale() == "Porcentaje"
+        figure = px.bar(pd.DataFrame(rows), x="Voto", y="Porcentaje" if percentage else "Reseñas",
+                        color="Sentimiento", barmode="stack", color_discrete_map=COLORS,
+                        hover_data={"Reseñas": True, "Porcentaje": ":.1%"})
+        figure.update_xaxes(title=None, tickmode="array", tickvals=VOTES,
+                            ticktext=[f"{vote}<br>n = {sizes[vote]}" for vote in VOTES])
+        if percentage:
             figure.update_yaxes(tickformat=".0%", range=[0, 1])
-        figure.update_layout(legend=dict(orientation="h", y=-0.2))
-        chart(figure)
-    st.subheader("Explorar reseñas")
-    visible = data
-    if sentiment != "Todos":
-        visible = visible[visible["VADER"].eq(sentiment)]
-    if vote != "Todos":
-        visible = visible[visible["Voto Steam"].eq(vote)]
-    st.caption(f"{len(visible)} de {len(data)} reseñas")
-    styled = visible.style.map(
-        lambda sentiment: f"color: {SENTIMENT_COLORS[sentiment]}; font-weight: 600",
-        subset=["VADER"],
-    )
-    st.dataframe(styled, hide_index=True, width="stretch")
-    # Evita que un texto de terceros se interprete como fórmula al abrir el CSV.
-    export = visible.copy()
-    export["Reseña"] = export["Reseña"].map(
-        lambda value: "'" + value if value.lstrip().startswith(("=", "+", "-", "@")) else value
-    )
-    st.download_button("Descargar reseñas filtradas", export.to_csv(index=False).encode("utf-8-sig"),
-                       "resenas.csv", "text/csv")
-    with st.expander("Cómo se interpreta VADER"):
-        st.write(
-            "Compound va de −1 a +1. Una reseña es positiva desde 0.05 y negativa "
-            "hasta −0.05. Entre ambos umbrales se clasifica como neutral. "
-            "El sarcasmo y la jerga pueden afectar la clasificación. "
-            "La muestra contiene reseñas recientes en inglés y puede cambiar entre consultas."
+        return figure_style(figure)
+
+    @reactive.calc
+    def filtered_reviews():
+        data = current_reviews()
+        if data is None:
+            return pd.DataFrame(columns=["Reseña", "VADER", "Compound", "Voto Steam"])
+        if input.sentiment() != "Todos":
+            data = data[data["VADER"].eq(input.sentiment())]
+        if input.vote() != "Todos":
+            data = data[data["Voto Steam"].eq(input.vote())]
+        return data.reset_index(drop=True)
+
+    @render.text
+    def review_count():
+        data = current_reviews()
+        return f"{len(filtered_reviews())} de {len(data)} reseñas" if data is not None else ""
+
+    @render.data_frame
+    def review_table():
+        data = filtered_reviews()
+        styles = [
+            {"rows": data.index[data["VADER"].eq(label)].tolist(), "cols": [1], "style": {"color": color, "font-weight": "600"}}
+            for label, color in COLORS.items() if data["VADER"].eq(label).any()
+        ]
+        return render.DataGrid(data, width="100%", height="420px", styles=styles)
+
+    @render.download(filename="resenas.csv")
+    def review_csv():
+        data = filtered_reviews().copy()
+        data["Reseña"] = data["Reseña"].map(
+            lambda text: "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text,
         )
+        yield data.to_csv(index=False).encode("utf-8-sig")
 
-
-def compare_games():
-    st.header("Comparar juegos")
-    st.caption("Reseñas recientes en inglés con el mismo límite de muestra por juego.")
-    st.sidebar.subheader("Filtros de comparación")
-    with st.sidebar.form("comparison"):
-        selected = st.multiselect(
-            "Juegos para comparar", list(GAMES), default=list(GAMES)[:2],
-            format_func=GAMES.get, max_selections=3,
-        )
-        limit = st.select_slider("Máximo por juego", REVIEW_LIMITS, value=50)
-        submitted = st.form_submit_button("Comparar", type="primary")
-    if submitted:
-        st.session_state.comparison_query = (selected, limit)
-    query = st.session_state.get("comparison_query")
-    if not query or len(query[0]) < 2:
-        st.info("Elige dos o tres juegos en la barra lateral y pulsa Comparar.")
-        return
-
-    selected, limit = query
-    rows, unavailable = [], []
-    with st.spinner("Preparando la comparación…"):
-        for app_id in selected:
-            try:
-                reviews = cached_reviews(app_id, limit)
-                scores = pd.DataFrame(score_reviews(reviews, vader()))
-            except REVIEW_ERRORS:
-                unavailable.append(GAMES[app_id])
+    @reactive.effect
+    @reactive.event(input.compare)
+    async def load_comparison():
+        games = tuple(map(int, input.compare_games() or ()))
+        limit = int(input.compare_limit())
+        if len(games) < 2:
+            comparison.set(None)
+            return
+        results = await asyncio.gather(*(get_reviews(game, limit) for game in games), return_exceptions=True)
+        rows, missing = [], []
+        for game, data in zip(games, results):
+            if isinstance(data, REVIEW_ERRORS) or isinstance(data, pd.DataFrame) and data.empty:
+                missing.append(GAMES[game])
                 continue
-            if scores.empty:
-                unavailable.append(GAMES[app_id])
-                continue
+            if isinstance(data, BaseException):
+                raise data
             rows.append({
-                "Juego": GAMES[app_id],
-                "Reseñas": len(scores),
-                "Textos positivos (VADER)": scores["VADER"].eq("Positivo").mean(),
-                "Recomiendan (Steam)": scores["Voto Steam"].eq("Recomienda").mean(),
+                "Muestra": f"{GAMES[game]}<br>n = {len(data)}",
+                "Reseñas": len(data),
+                "Textos positivos (VADER)": data["VADER"].eq("Positivo").mean(),
+                "Recomiendan (Steam)": data["Voto Steam"].eq("Recomienda").mean(),
             })
-    if unavailable:
-        st.warning("Sin reseñas disponibles para " + ", ".join(unavailable))
-    if len(rows) < 2:
-        st.info("Se necesitan datos de al menos dos juegos para mostrar la comparación.")
-        return
-    data = pd.DataFrame(rows)
-    data["Muestra"] = data["Juego"] + "<br>n = " + data["Reseñas"].astype(str)
-    measures = ["Textos positivos (VADER)", "Recomiendan (Steam)"]
-    figure = px.bar(
-        data.melt(id_vars=["Muestra", "Reseñas"], value_vars=measures, var_name="Métrica", value_name="Proporción"),
-        x="Proporción", y="Muestra", color="Métrica", barmode="group", orientation="h",
-        text="Proporción", hover_data={"Reseñas": True, "Proporción": ":.1%"},
-        category_orders={"Muestra": data["Muestra"].tolist()},
-        color_discrete_sequence=[SENTIMENT_COLORS["Positivo"], CHART_BLUE],
-    )
-    figure.update_traces(textposition="outside", texttemplate="%{x:.1%}", cliponaxis=False)
-    figure.update_xaxes(
-        title=None, range=[0, 1.18], tickformat=".0%", tickmode="array",
-        tickvals=[0, 0.25, 0.5, 0.75, 1],
-    )
-    figure.update_yaxes(title=None, autorange="reversed", automargin=True)
-    figure.update_layout(legend=dict(orientation="h", y=1.12))
-    chart(figure)
+        comparison.set((rows, missing))
+
+    @render.ui
+    def comparison_status():
+        result = comparison()
+        if result is None:
+            return ui.p("Elige dos o tres juegos y pulsa Comparar.", class_="muted")
+        _, missing = result
+        if missing:
+            return ui.p("Sin reseñas disponibles para " + ", ".join(missing), class_="notice")
+        return None
+
+    @render_plotly
+    def comparison_chart():
+        result = comparison()
+        if result is None or len(result[0]) < 2:
+            return empty_figure("Se necesitan datos de dos juegos para comparar.")
+        data = pd.DataFrame(result[0])
+        measures = ["Textos positivos (VADER)", "Recomiendan (Steam)"]
+        figure = px.bar(
+            data.melt(id_vars=["Muestra", "Reseñas"], value_vars=measures,
+                      var_name="Métrica", value_name="Proporción"),
+            x="Proporción", y="Muestra", color="Métrica", barmode="group", orientation="h",
+            text="Proporción", hover_data={"Reseñas": True, "Proporción": ":.1%"},
+            category_orders={"Muestra": data["Muestra"].tolist()},
+            color_discrete_sequence=[COLORS["Positivo"], BLUE],
+        )
+        figure.update_traces(textposition="outside", texttemplate="%{x:.1%}", cliponaxis=False)
+        figure.update_xaxes(title=None, range=[0, 1.18], tickformat=".0%",
+                            tickvals=[0, 0.25, 0.5, 0.75, 1])
+        figure.update_yaxes(title=None, autorange="reversed")
+        return figure_style(figure)
 
 
-views = {
-    "Ranking": ranking, "Histórico": player_trends,
-    "Reseñas": reviews_view, "Comparar juegos": compare_games,
-}
-views[page]()
-periodic_capture(page)
+app = App(app_ui, server)
